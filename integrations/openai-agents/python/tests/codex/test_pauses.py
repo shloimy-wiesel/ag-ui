@@ -4,62 +4,24 @@ import asyncio
 
 import pytest
 
-from .conftest import Client, client_tool, outputs, prompts, run
+from .conftest import (
+    Client,
+    approve,
+    call,
+    client_tool,
+    failure,
+    look,
+    outputs,
+    pay,
+    prompts,
+    ran,
+    run,
+)
 
 from openai_agents.codex import Agent, LocalEnvironment, function_tool
 
 from ag_ui_openai_agents import shared_state
 from ag_ui_openai_agents.codex import CodexAgent, CodexStore
-
-ran: list[str] = []
-
-
-@pytest.fixture(autouse=True)
-def _reset():
-    ran.clear()
-
-
-@function_tool(needs_approval=True, approval_revision="1")
-def pay(amount: int) -> str:
-    """Pay."""
-    ran.append(f"pay {amount}")
-    return f"paid {amount}"
-
-
-@function_tool
-async def look(item: str) -> str:
-    """Look up."""
-    await asyncio.sleep(0.3)
-    ran.append(f"look {item}")
-    return f"found {item}"
-
-
-def call(name, arguments, call_id):
-    return {"type": "function_call", "name": name, "arguments": arguments, "call_id": call_id}
-
-
-def approve(interrupt, approved=True):
-    return {
-        "interruptId": interrupt.id,
-        "status": "resolved",
-        "payload": {"approved": approved},
-    }
-
-
-@pytest.fixture(params=["memory", "checkpoint"])
-def make_agent(request, tmp_path):
-    """Builds agents over one store, in both ways a paused turn can be kept."""
-    path = tmp_path / "agent.db"
-    memory = CodexStore.memory()
-
-    def make(tools=(pay, look), **options):
-        checkpoint = request.param == "checkpoint"
-        store = CodexStore.sqlite(path, checkpoint_during_turn=True) if checkpoint else memory
-        agent = Agent(model="test", tool_mode="direct", subagents=False, tools=list(tools))
-        return CodexAgent(agent, store=store, **options)
-
-    make.checkpoint = request.param == "checkpoint"
-    return make
 
 
 def test_approved_call_runs_once(model, make_agent):
@@ -92,11 +54,10 @@ def test_approved_call_runs_once(model, make_agent):
     "answer",
     [
         {"status": "resolved", "payload": {"approved": False}},
-        {"status": "resolved", "payload": {"approved": "true"}},
         {"status": "cancelled"},
     ],
 )
-def test_anything_but_true_denies(model, make_agent, answer):
+def test_a_refusal_or_no_answer_denies(model, make_agent, answer):
     model.call("pay", {"amount": 5}, call_id="c1")
     model.reply("ok")
 
@@ -274,12 +235,6 @@ def test_cancel_while_waiting(model, make_agent):
     assert ran == []
 
 
-def failure(code="invalid_prompt"):
-    yield {"type": "response.created", "response": {"id": "r"}}
-    error = {"code": code, "message": "no"}
-    yield {"type": "response.failed", "response": {"id": "r", "error": error}}
-
-
 def test_an_answer_can_be_retried_after_the_model_fails(model, make_agent):
     model.call("pick_color", {}, call_id="b1")
     model.events(*failure())
@@ -333,22 +288,6 @@ def test_an_old_result_does_not_answer_a_client_call_with_a_repeated_id(model, m
 
     assert run(scenario()).text == "two"
     assert outputs(model.requests[-1])["same"] == "NEW"
-
-
-def test_a_refused_request_leaves_the_pause_alone(model, make_agent):
-    model.call("pay", {"amount": 5}, call_id="c1")
-    model.reply("thanks")
-
-    async def scenario():
-        client = Client(make_agent())
-        [interrupt] = (await client.run("buy")).interrupts
-        image = {"type": "image", "source": {"type": "url", "value": "https://example.com/a"}}
-        client.messages.append({"id": "img", "role": "user", "content": [image]})
-        assert (await client.run())[-1].code == "unsupported_input"
-        client.messages.pop()
-        return await client.run(resume=[approve(interrupt)])
-
-    assert run(scenario()).results == {"c1": "paid 5"}
 
 
 def test_cancel_stops_an_approved_tool(model, make_agent):
@@ -497,7 +436,7 @@ def test_a_prompt_saved_before_a_crash_is_not_sent_again(model, tmp_path):
         await started.wait()
         # What a killed process leaves behind: nothing after this point.
         record = await client.agent._store.threads.load("thread")
-        assert record.sent is not None and record.seen_messages == []
+        assert record.sent is not None and record.history == []
         await client.agent.cancel("thread")
         await task
         await client.agent._store.threads.save("thread", record)

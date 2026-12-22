@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import uuid4
 
 from openai_agents.codex import (
     Agent,
     ApprovalRequest,
+    CommandExecutionItem,
+    ContextCompactionItem,
+    FileChangeItem,
+    FunctionTool,
     ItemCompleted,
     ItemStarted,
     MessageItem,
@@ -26,18 +32,27 @@ from openai_agents.codex import (
 )
 
 from ..state import SharedState, use_shared_state
+from ._sdk import CODE_MODE_TOOLS, COMMAND_TOOL, PATCH_TOOL
 from .events import CallKey, ToolEnded, ToolStarted
+from .history import HistoryEntry
 
-SETTLED_DELAY = 0.05
-"""Seconds of silence before a turn counts as waiting for the user, once every
-call of the model's response is accounted for."""
+# A turn pauses once every call of the model's response either waits for the
+# user or has finished. The events and hooks say so, except in the cases below,
+# where the runtime is silent. There, a turn that waits for the user counts as
+# paused after some seconds without an event. In memory a pause that comes too
+# early only costs a round trip, since the turn goes on in the background.
 
 UNSETTLED_DELAY = 0.5
-"""The same when a call is unaccounted for: the runtime reports a call it
-rejects itself (unknown tool, bad arguments) only after the others finish."""
+"""When a call is unaccounted for. The runtime reports a call it rejects itself
+(unknown tool, bad arguments) only after the waiting ones are answered."""
 
 STREAMING_DELAY = 5.0
-"""The same while the model may still be adding calls to its response."""
+"""When the model has not finished its response, which could add more calls. A
+dropped connection looks the same until the waiting calls are answered."""
+
+CHECKPOINT_STREAMING_DELAY = 60.0
+"""The same with checkpoints, where a pause ends the turn, and a call the model
+had not finished writing would be lost."""
 
 _current_call: ContextVar[ToolInvocation] = ContextVar("ag_ui_codex_call")
 
@@ -80,7 +95,7 @@ class Turn:
         *,
         open_session: Callable[[Agent, RunHooks], Session],
         prompt: str,
-        message_ids: list[str],
+        messages: list[HistoryEntry],
         client_tools: list[str],
         checkpoints: bool,
         max_turns: int | None,
@@ -88,13 +103,15 @@ class Turn:
         stream_tool_arguments: bool,
         on_open: Callable[[Session], Awaitable[None]],
     ) -> None:
-        self.message_ids = message_ids
+        self.messages = messages
         """Client messages in this turn's prompt."""
         self.state = state
         self.waiting: dict[str, Waiting] = {}
         """Calls waiting for the user, by interrupt id."""
         self.cancelled = False
         """Whether the application cancelled the turn."""
+        self.completed = False
+        """Whether the turn ran to its end, and its session has all of it."""
         self.active_agent: Agent | None = None
         """The agent a handoff left in charge, if there was one."""
         self.calls: dict[CallKey, ToolInvocation] = {}
@@ -111,13 +128,18 @@ class Turn:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._root_thread: str | None = None
         self._running: set[CallKey] = set()
-        self._unsettled: set[str] = set()
+        self._checks = 0
+        self._unsettled: dict[str, str] = {}
         self._response_done = False
         self._task: asyncio.Task[None] | None = None
         self._ended = False
 
     def start(self, agent: Agent) -> None:
         """Start the turn. ``agent``'s callbacks must be bound to this turn."""
+        if self._checkpoints:
+            agent = replace(agent, tools=[self._watch_policies(tool) for tool in agent.tools])
+            if agent.approval_handler not in (None, self.approve):
+                agent.approval_handler = self._watched(agent.approval_handler)
         # Tools run in tasks started from this one, so they inherit the state.
         with use_shared_state(self.state):
             self._task = asyncio.create_task(self._run(agent))
@@ -129,8 +151,11 @@ class Turn:
         is waiting: answer some of ``waiting`` and call this again.
         """
         while True:
+            patience = self._patience()
+            if patience == 0 and self._queue.empty():
+                return
             try:
-                event = await asyncio.wait_for(self._queue.get(), self._patience())
+                event = await asyncio.wait_for(self._queue.get(), patience or None)
             except (TimeoutError, asyncio.TimeoutError):
                 return
             if isinstance(event, _Wake):
@@ -222,34 +247,93 @@ class Turn:
 
     def _end(self, error: BaseException | None) -> None:
         self._ended = True
+        self.completed = error is None
         self._queue.put_nowait(Ended(error))
 
     def _subagent(self, thread_id: str) -> str | None:
         return None if thread_id == self._root_thread else thread_id
 
     def _patience(self) -> float | None:
-        """How long to wait for the next event before the turn counts as waiting."""
-        if not self.waiting or self._running:
+        """How long to wait for the next event before the turn counts as paused.
+
+        None if it is not waiting for the user, or something else is running.
+        """
+        if not self.waiting or self._running or self._checks:
             return None
         if not self._response_done:
-            return STREAMING_DELAY
+            return CHECKPOINT_STREAMING_DELAY if self._checkpoints else STREAMING_DELAY
         waiting = {w.key[1] for w in self.waiting.values() if w.key[0] is None}
-        return UNSETTLED_DELAY if self._unsettled - waiting else SETTLED_DELAY
+        return UNSETTLED_DELAY if self._unsettled.keys() - waiting else 0
+
+    def _watch_policies(self, tool: Any) -> Any:
+        """Notice when a tool's own input checks run: the runtime does not say."""
+        if not isinstance(tool, FunctionTool):
+            return tool
+        # Only wrap what is there. A policy also brings a time limit.
+        watched = {
+            name: self._watched(check)
+            for name in ("input_transform", "input_guardrail")
+            if (check := getattr(tool, name)) is not None
+        }
+        return replace(tool, **watched) if watched else tool
+
+    def _watched(self, check: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        """Hold up the pause while ``check``, a callback of the application, runs."""
+        loop = asyncio.get_running_loop()
+
+        def count(change: int) -> None:
+            self._checks += change
+            self._queue.put_nowait(_Wake())
+
+        async def finish(result: Awaitable[Any]) -> Any:
+            try:
+                return await result
+            finally:
+                count(-1)
+
+        if inspect.iscoroutinefunction(check):
+
+            @functools.wraps(check)
+            async def watched(value: Any) -> Any:
+                count(1)
+                return await finish(check(value))
+
+        else:
+
+            @functools.wraps(check)
+            def watched(value: Any) -> Any:
+                # The SDK runs these in a thread, and awaits what they return.
+                loop.call_soon_threadsafe(count, 1)
+                result = None
+                try:
+                    result = check(value)
+                finally:
+                    if not inspect.isawaitable(result):
+                        loop.call_soon_threadsafe(count, -1)
+                return finish(result) if inspect.isawaitable(result) else result
+
+        return watched
 
     def _track(self, event: Any) -> None:
         if isinstance(event, ResponseCompleted):
             self._response_done = True
         elif isinstance(event, ItemStarted):
-            if isinstance(event.item, (MessageItem, ReasoningItem)):
+            if isinstance(event.item, (MessageItem, ReasoningItem, ContextCompactionItem)):
                 self._response_done = False
         elif isinstance(event, ItemCompleted):
             if isinstance(event.item, ToolCallItem) and event.item.call_id:
-                self._unsettled.add(event.item.call_id)
+                # Calls come before the end of their response, so this is a new one,
+                # unless a script makes them (Code Mode, never with checkpoints).
+                if self._checkpoints or CODE_MODE_TOOLS.isdisjoint(self._unsettled.values()):
+                    self._response_done = False
+                self._unsettled[event.item.call_id] = event.item.name
             elif isinstance(event.item, ToolCallOutputItem) and event.item.call_id:
-                self._unsettled.discard(event.item.call_id)
+                self._unsettled.pop(event.item.call_id, None)
                 self._response_done = False
+            elif isinstance(event.item, (CommandExecutionItem, FileChangeItem)):
+                self._unsettled.pop(event.item.id, None)
         elif isinstance(event, ToolEnded) and event.key[0] is None:
-            self._unsettled.discard(event.key[1])
+            self._unsettled.pop(event.key[1], None)
 
 
 def saved_interrupt_id(turn_id: str, call_id: str) -> str:
@@ -257,7 +341,7 @@ def saved_interrupt_id(turn_id: str, call_id: str) -> str:
     return f"{turn_id}:{call_id}"
 
 
-_NATIVE_TOOLS = {"command": "exec_command", "patch": "apply_patch"}
+_NATIVE_TOOLS = {"command": COMMAND_TOOL, "patch": PATCH_TOOL}
 
 
 class _Hooks(RunHooks):

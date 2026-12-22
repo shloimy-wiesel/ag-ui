@@ -22,7 +22,6 @@ from ag_ui.core import (
     ToolMessage,
 )
 
-
 _STARTS = (TextMessageStartEvent, ReasoningMessageStartEvent, ToolCallStartEvent)
 
 
@@ -40,6 +39,11 @@ class Transcript:
     def __init__(self, messages: Iterable[Message] = ()) -> None:
         self._messages: dict[str, Message] = {message.id: message for message in messages}
         self._discarded = False
+
+    @property
+    def messages(self) -> list[Message]:
+        """The conversation as the client has it."""
+        return list(self._messages.values())
 
     def discard(self, message_id: str) -> None:
         """Take back a message or tool call that was already streamed."""

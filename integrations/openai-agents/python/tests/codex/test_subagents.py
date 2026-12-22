@@ -1,6 +1,7 @@
 """Native subagents, Code Mode and handoffs."""
 
 import asyncio
+import time
 
 import pytest
 
@@ -137,9 +138,13 @@ def test_code_mode_calls_can_wait_for_the_user(model):
     model.reply("done")
 
     async def scenario():
-        agent = CodexAgent(Agent(model="gpt-6.2-sol", subagents=False, tools=[pay]))
+        agent = CodexAgent(
+            Agent(model="gpt-6.2-sol", subagents=False, tools=[pay]), activities=True
+        )
         client = Client(agent, tools=[client_tool()])
+        began = time.monotonic()
         paused = await client.run("go")
+        assert time.monotonic() - began < 4  # Not the wait for an unfinished response.
         assert paused.calls["x1"] == ("exec", {"input": script})
         [interrupt] = paused.interrupts
         paused = await client.run(
@@ -335,11 +340,7 @@ def test_threads_run_side_by_side(model):
         model.reply("ok")
 
     async def scenario():
-        agent = CodexAgent(
-            Agent(model="test", tool_mode="direct", subagents=False, tools=[meet])
-        )
-        return await asyncio.gather(
-            Client(agent, "one").run("hi"), Client(agent, "two").run("hi")
-        )
+        agent = CodexAgent(Agent(model="test", tool_mode="direct", subagents=False, tools=[meet]))
+        return await asyncio.gather(Client(agent, "one").run("hi"), Client(agent, "two").run("hi"))
 
     assert [events.text for events in run(scenario())] == ["ok", "ok"]

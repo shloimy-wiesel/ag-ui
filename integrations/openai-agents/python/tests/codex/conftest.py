@@ -8,15 +8,85 @@ import pytest
 
 pytest.importorskip("openai_agents.codex", reason="needs the OpenAI Agents SDK v1 alpha")
 
+from openai_agents.codex import Agent, function_tool  # noqa: E402
 from openai_agents.codex.testing import mock_responses  # noqa: E402
 
 from ag_ui.core import RunAgentInput, Tool, UserMessage  # noqa: E402
+from ag_ui_openai_agents.codex import CodexAgent, CodexStore  # noqa: E402
+
+from .wire import ask, check_wire, why_no_client  # noqa: E402
 
 
 @pytest.fixture
 def model(tmp_path: Path):
     with mock_responses(tmp_path / "codex") as script:
         yield script
+
+
+@pytest.fixture
+def ts_client():
+    """Sends requests to the TypeScript client; skips without one."""
+    if reason := why_no_client():
+        pytest.skip(reason)
+    return ask
+
+
+ran: list[str] = []
+"""What the tools did, emptied before each test."""
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    ran.clear()
+
+
+@function_tool(needs_approval=True, approval_revision="1")
+def pay(amount: int) -> str:
+    """Pay."""
+    ran.append(f"pay {amount}")
+    return f"paid {amount}"
+
+
+@function_tool
+async def look(item: str) -> str:
+    """Look up."""
+    await asyncio.sleep(0.3)
+    ran.append(f"look {item}")
+    return f"found {item}"
+
+
+def call(name, arguments, call_id):
+    return {"type": "function_call", "name": name, "arguments": arguments, "call_id": call_id}
+
+
+def approve(interrupt, approved=True):
+    return {
+        "interruptId": interrupt.id,
+        "status": "resolved",
+        "payload": {"approved": approved},
+    }
+
+
+@pytest.fixture(params=["memory", "checkpoint"])
+def make_agent(request, tmp_path):
+    """Builds agents over one store, in both ways a paused turn can be kept."""
+    path = tmp_path / "agent.db"
+    memory = CodexStore.memory()
+
+    def make(tools=(pay, look), **options):
+        checkpoint = request.param == "checkpoint"
+        store = CodexStore.sqlite(path, checkpoint_during_turn=True) if checkpoint else memory
+        agent = Agent(model="test", tool_mode="direct", subagents=False, tools=list(tools))
+        return CodexAgent(agent, store=store, **options)
+
+    make.checkpoint = request.param == "checkpoint"
+    return make
+
+
+def failure(code="invalid_prompt"):
+    yield {"type": "response.created", "response": {"id": "r"}}
+    error = {"code": code, "message": "no"}
+    yield {"type": "response.failed", "response": {"id": "r", "error": error}}
 
 
 class Client:
@@ -40,7 +110,7 @@ class Client:
             self.messages.append(UserMessage(id=f"{self.name}-{self.runs}", content=text))
         request = RunAgentInput(
             thread_id=self.thread_id,
-            run_id=f"run-{self.runs}",
+            run_id=f"{self.name}-run-{self.runs}",
             messages=self.messages,
             tools=self.tools,
             context=context or [],
@@ -51,6 +121,7 @@ class Client:
         async for event in self.agent.run_streamed(request):
             events.append(event)
         check_sequence(events)
+        check_wire(events)
         self._apply(events)
         return Events(events)
 

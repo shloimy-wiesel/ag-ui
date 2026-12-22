@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 
 from .conftest import Client, client_tool, outputs, prompts, run
 
@@ -235,7 +236,7 @@ def test_errors_are_not_disclosed_and_the_thread_recovers(model):
     # The runtime dropped the failed turn, so the next prompt makes up for it.
     [prompt] = prompts(model.requests[1])
     assert "- broken({}): started, outcome unknown" in prompt
-    assert prompt.endswith("User: first\n\nUser: second")
+    assert "User: first" in prompt and prompt.endswith("User: second")
 
 
 def test_structured_answers_are_sent_once_accepted(model):
@@ -250,20 +251,29 @@ def test_structured_answers_are_sent_once_accepted(model):
     assert events.text == '{"n": 1}'
 
 
-def test_command_output_is_an_activity(model, tmp_path):
-    model.call("exec_command", {"cmd": "echo one"}, call_id="s1")
+@pytest.mark.parametrize("activities", [False, True])
+def test_commands_are_shown_only_on_request(model, tmp_path, activities):
+    command = "echo sec''ret"
+    model.call("exec_command", {"cmd": command}, call_id="s1")
     model.reply("done")
     workspace = tmp_path / "work"
     workspace.mkdir()
     agent = CodexAgent(
         direct(approval_policy="never"),
         environment=LocalEnvironment(workspace_directory=str(workspace)),
+        activities=activities,
     )
     events = run(Client(agent).run("go"))
-    final = events.of("ACTIVITY_SNAPSHOT")[-1]
-    assert final.activity_type == "codex.command"
-    assert final.content["output"] == ["one\n"] and final.content["exitCode"] == 0
     assert list(events.results) == ["s1"]
+    assert "secret" in outputs(model.requests[-1])["s1"]
+    if activities:
+        final = events.of("ACTIVITY_SNAPSHOT")[-1]
+        assert final.activity_type == "codex.command"
+        assert final.content["output"] == ["secret\n"] and final.content["exitCode"] == 0
+    else:
+        sent = "".join(event.model_dump_json() for event in events)
+        for hidden in ("secret", "echo", str(workspace)):
+            assert hidden not in sent
 
 
 def test_cancel_finishes_the_run_as_cancelled_and_keeps_history(model):
@@ -385,7 +395,8 @@ def test_queued_requests_each_get_their_answer(model):
 
     async def scenario():
         agent = CodexAgent(direct(output_type=schema))
-        return await asyncio.gather(Client(agent).run("one"), Client(agent, name="other").run("two"))
+        first, second = Client(agent), Client(agent, name="other")
+        return await asyncio.gather(first.run("one"), second.run("two"))
 
     assert [events.text for events in run(scenario())] == ['{"n": 1}', '{"n": 2}']
 

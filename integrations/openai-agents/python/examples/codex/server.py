@@ -57,6 +57,7 @@ workspace = CodexAgent(
     store=CodexStore.sqlite(DATA / "workspace.db"),
     environment=LocalEnvironment(workspace_directory=str(WORKSPACE)),
     subagent_events=True,
+    activities=True,  # Shows commands, their output and diffs to the client.
     max_turns=40,
 )
 

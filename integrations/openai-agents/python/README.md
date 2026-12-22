@@ -1007,7 +1007,7 @@ A runnable version is in [`examples/codex`](examples/codex/README.md).
 | Assistant text | `TEXT_MESSAGE_*` |
 | Reasoning summaries | `REASONING_*`, one message per summary part |
 | Function, MCP, Code Mode and built-in tool calls | `TOOL_CALL_*`. Set `stream_tool_arguments=True` to stream function arguments as the model writes them |
-| Commands, file changes, web searches, compaction | Activity messages `codex.command`, `codex.file_change`, `codex.web_search`, `codex.compaction` |
+| Commands, file changes, web searches, compaction | With `activities=True`: activity messages `codex.command`, `codex.file_change`, `codex.web_search`, `codex.compaction` |
 | Native subagents | With `subagent_events=True`: `SUBAGENT_*`, and their function calls tagged with `subagentRunId` |
 | Approvals of functions, commands and patches | `RUN_FINISHED` with an interrupt. Resume with `{"approved": true}` |
 | Client tools (`RunAgentInput.tools`) | `RUN_FINISHED` with `pendingToolCallIds`; the next request brings the results |
@@ -1017,10 +1017,19 @@ A runnable version is in [`examples/codex`](examples/codex/README.md).
 
 ### Conversations and pauses
 
-The runtime owns the history. Each AG-UI thread is one stored SDK session, and
-a request adds only its new user messages, so edits a client makes to earlier
-messages have no effect. A thread this server does not know starts with the
-client's history as text.
+Each AG-UI thread is one stored SDK session. As AG-UI requires, the `messages`
+of a request count as the whole conversation:
+
+- If they continue the stored one, only the new user messages are added. The
+  session also keeps what AG-UI does not carry, such as encrypted reasoning.
+- If earlier messages were edited, removed or reordered, or the last message is
+  asked again, a new session is started. It gets the client's version as text,
+  tool calls included. The same goes for a thread this server does not know.
+- A client must therefore send the full history, as `@ag-ui/client` does. A
+  request without any message, such as a bare `resume`, changes nothing.
+- An approval asked for before such a change cannot be given any more. The
+  client has to deny or cancel it first. If it never received the interrupt, it
+  gets it again by sending the conversation unchanged.
 
 | Store | Conversations | A call waiting for the user |
 | --- | --- | --- |
@@ -1033,6 +1042,11 @@ The SDK allows checkpoints only for agents with `tool_mode="direct"`,
 Guardian. Tools with `needs_approval=True` also need an `approval_revision`.
 For other agents, route a thread's requests to the same process.
 
+Workers on one machine can share a SQLite store. A thread is locked while a
+request uses it, or while its turn waits in memory, so no message is answered
+twice. A request that finds the thread in use for 5 seconds, by this or another
+worker, fails with `thread_busy`. `cancel` reaches only turns of its own process.
+
 With checkpoints, a tool that raises gets a generic error as its result, and the
 exception is only logged. A server tool that is cut off (a crash, a disconnect or
 `cancel`) may or may not have taken effect. The thread then answers with the
@@ -1042,12 +1056,47 @@ with the SDK's `SQLiteSessionStorage.resolve_tool()`.
 Without checkpoints, the SDK drops a turn that fails. The next request sends
 its messages again, with a note of the tool calls the failed turn had made.
 
+### When a turn counts as waiting
+
+A run ends once every call of the model's response waits for the user or is
+done. The SDK reports that, with these exceptions, where the adapter waits for
+a moment of silence instead:
+
+- 0.5 seconds if the SDK rejects a call itself (unknown tool, bad arguments), or
+  while a command, Code Mode or `wait_agent` runs beside the waiting call.
+- 5 seconds if the model has not finished its response, or 60 with checkpoints.
+
+In memory a run that ends too early loses nothing: the turn goes on, and the
+next run delivers the rest. With checkpoints, a call that had not started by
+then is not run, and the model sees it as aborted.
+
+### Error codes
+
+| `RUN_ERROR` code | Meaning |
+| --- | --- |
+| `no_new_message` | Nothing to answer, or this `runId` was already answered |
+| `interrupt_not_found` | The approval was already answered, or it expired |
+| `invalid_resume` | An answer without a boolean `approved`, or two that contradict each other |
+| `interrupt_open` | The conversation was changed while an approval is open |
+| `history_changed` | An approval was given for a conversation that has changed since |
+| `thread_busy` | Another request or worker is using the thread |
+| `agent_closed` | The application called `aclose()` |
+| `tool_outcome_unknown` | See above |
+
+After the first seven, the request ran nothing.
+Failures of the SDK or a tool keep the SDK's code, with a generic message.
+
 ### Before you deploy
 
 - **Check who owns a thread.** The client chooses `threadId`, and it alone
   selects the stored conversation and its pending approvals.
-- **Activities show internals:** command output, diffs and absolute paths. Turn
-  them off with `activities=False`.
+- **Commands are hidden by default.** Their text, output, diffs and paths reach
+  the client only with `activities=True`. An approval always shows the command
+  it is for. Results of your own tools are always sent.
+- **Some tool names are taken.** With an environment these are `exec_command`,
+  `write_stdin`, `apply_patch` and `view_image`; unless `tool_mode="direct"`,
+  also `exec` and `wait`. Client tools with these names are ignored, and your own
+  are treated as the runtime's.
 - **Tools run concurrently.** The SDK runs function calls one at a time by
   default; this adapter lifts that, so that all calls waiting for the user are
   asked together. In memory you can set `max_function_tool_concurrency` yourself.
@@ -1058,13 +1107,18 @@ its messages again, with a note of the tool calls the failed turn had made.
 
 ### Not supported
 
-- Image, audio and file input. The request fails with `unsupported_input`;
-  later text messages on the thread still work.
+- Image, audio and file input. It is left out with a warning, and the model is
+  told that it cannot see it.
 - System and developer messages from the client. They are ignored; use the
   agent's `instructions` or AG-UI context.
 - Text and reasoning of subagents. The SDK does not expose them.
 - Resuming subagents, Code Mode or commands after a restart. The SDK cannot
   checkpoint them.
+
+The SDK has no public API for the contents of a checkpoint or for which subagent
+an item belongs to. The adapter reads both in one module, `codex/_sdk.py`, which
+stops the run if a checkpoint looks unfamiliar. Another SDK version logs a
+warning.
 
 ## Testing and local development
 

@@ -8,7 +8,7 @@
   SDK v1 alpha (Codex runtime, tested with 1.0.0a7) over AG-UI. `CodexAgent`
   and `add_codex_fastapi_endpoint` cover streamed text, reasoning summaries,
   tool calls, commands, file changes, native subagents, approvals, client
-  tools, stored sessions and cancellation. See "Experimental: SDK v1 alpha" in
+  tools, stored sessions shared between workers, and cancellation. See "Experimental: SDK v1 alpha" in
   the README.
 
 ### Changed

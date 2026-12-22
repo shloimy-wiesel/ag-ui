@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from .conftest import run  # noqa: F401 — skips this module without the v1 SDK
+from .conftest import prompts
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -33,23 +33,23 @@ def test_a_request_streams_as_sse(model):
     assert "Hello" in [event.get("delta") for event in events]
 
 
-def test_images_are_refused_clearly(model):
+def test_images_are_left_out_without_failing(model):
+    """The protocol forbids failing a run over content the agent cannot use."""
+    model.reply("I cannot see it")
     app = FastAPI()
     add_codex_fastapi_endpoint(app, CodexAgent(Agent(model="test", subagents=False)))
     image = {"type": "image", "source": {"type": "url", "value": "https://example.com/a.png"}}
+    text = {"type": "text", "text": "What is this?"}
     body = {
         "threadId": "t",
         "runId": "r",
-        "messages": [{"id": "u", "role": "user", "content": [image]}],
+        "messages": [{"id": "u", "role": "user", "content": [text, image]}],
     }
     with TestClient(app) as client:
         last = client.post("/", json=body).text.strip().splitlines()[-1]
-        assert json.loads(last[6:])["code"] == "unsupported_input"
-        # It stays in the client's history, and must not block the thread.
-        model.reply("fine")
-        body["messages"].append({"id": "u2", "role": "user", "content": "just text"})
-        last = client.post("/", json=body).text.strip().splitlines()[-1]
-        assert json.loads(last[6:])["type"] == "RUN_FINISHED"
+    assert json.loads(last[6:])["type"] == "RUN_FINISHED"
+    [prompt] = prompts(model.requests[0])
+    assert prompt.startswith("What is this?") and "cannot see" in prompt
 
 
 def test_classic_names_explain_which_sdk_they_need():

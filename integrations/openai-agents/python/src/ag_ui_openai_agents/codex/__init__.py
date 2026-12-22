@@ -13,7 +13,7 @@ Example:
 """
 
 try:
-    import openai_agents.codex as _sdk  # noqa: F401
+    import openai_agents.codex  # noqa: F401
 except ModuleNotFoundError as error:
     if error.name not in ("openai_agents", "openai_agents.codex"):
         raise
@@ -23,8 +23,10 @@ except ModuleNotFoundError as error:
         name=error.name,
     ) from error
 
-from .agent import CodexAgent, CodexRequestError
+from ._sdk import warn_if_untested
+from .agent import CodexAgent
 from .endpoint import add_codex_fastapi_endpoint
+from .run import CodexRequestError
 from .store import (
     CodexStore,
     InMemoryThreadStore,
@@ -32,6 +34,8 @@ from .store import (
     ThreadRecord,
     ThreadStore,
 )
+
+warn_if_untested()
 
 __all__ = [
     "CodexAgent",

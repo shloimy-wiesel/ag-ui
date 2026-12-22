@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,9 +61,13 @@ from ag_ui.core import (
 )
 
 from ..engine.helpers import new_message_id, new_reasoning_id, new_tool_call_id, to_string
+from ._sdk import SUBAGENT_WORK_TOOL, subagent_activity
 from .transcript import Transcript
 
 logger = logging.getLogger(__name__)
+
+HIDDEN = "[Output not shown]"
+"""Result of a runtime tool, such as a command, while ``activities`` is off."""
 
 CallKey = tuple[str | None, str]
 """Identifies a tool call: the subagent's SDK thread id (None for the main
@@ -130,11 +134,17 @@ class CodexEventTranslator:
     """
 
     def __init__(
-        self, *, model: str | None, subagent_events: bool = False, activities: bool = True
+        self,
+        *,
+        model: str | None,
+        subagent_events: bool = False,
+        activities: bool = True,
+        hidden_tools: Set[str] = frozenset(),
     ) -> None:
         self._model = model
         self._subagent_events = subagent_events
         self._activities = activities
+        self._hidden_tools = hidden_tools
         self._out: list[BaseEvent] = []
         self._transcript = Transcript()
         self._texts: dict[str, _Text] = {}
@@ -339,6 +349,11 @@ class CodexEventTranslator:
             return None
         return self._subagent_run_id(thread_id)
 
+    @property
+    def messages(self) -> list[Message]:
+        """The conversation as the client has it after the events so far."""
+        return self._transcript.messages
+
     def take(self) -> list[BaseEvent]:
         """Events queued by ``show_call`` and ``show_result``."""
         return self._take()
@@ -366,7 +381,9 @@ class CodexEventTranslator:
             self._complete_call(item)
         elif isinstance(item, ToolCallOutputItem):
             if item.call_id is not None:
-                self.show_result((None, item.call_id), item.output)
+                key = (None, item.call_id)
+                hidden = self._call_names.get(key) in self._hidden_tools
+                self.show_result(key, HIDDEN if hidden else item.output)
         elif isinstance(item, UnknownItem):
             self._subagent_activity(item.raw)
         else:
@@ -462,6 +479,8 @@ class CodexEventTranslator:
     # Tool calls
 
     def _arguments_delta(self, event: ToolArgumentsDelta) -> None:
+        if event.name in self._hidden_tools:
+            return
         key = (None, event.call_id)
         streamed = self._streamed_calls.get(event.call_id)
         if streamed is not None and streamed.request_id != event.request_id:
@@ -478,9 +497,7 @@ class CodexEventTranslator:
         delta = event.delta
         if not streamed.open:
             streamed.open = True
-            self._emit(
-                ToolCallStartEvent(tool_call_id=streamed.agui_id, tool_call_name=event.name)
-            )
+            self._emit(ToolCallStartEvent(tool_call_id=streamed.agui_id, tool_call_name=event.name))
             # Clients replace the arguments of a call that starts again.
             delta = streamed.arguments
         self._emit(ToolCallArgsEvent(tool_call_id=streamed.agui_id, delta=delta))
@@ -491,10 +508,8 @@ class CodexEventTranslator:
         if streamed is not None:
             self._close_streamed(streamed)
             return
-        raw = item.raw.get("arguments")
-        self.show_call(
-            (None, call_id), item.name, raw if isinstance(raw, str) else item.arguments
-        )
+        arguments = {} if item.name in self._hidden_tools else item.arguments
+        self.show_call((None, call_id), item.name, arguments)
 
     def _discard_call(self, streamed: _StreamedCall) -> None:
         self._streamed_calls.pop(streamed.call_id, None)
@@ -575,23 +590,22 @@ class CodexEventTranslator:
     # Subagents
 
     def _subagent_activity(self, raw: Mapping[str, Any]) -> None:
-        if raw.get("type") != "subAgentActivity" or not self._subagent_events:
+        activity = subagent_activity(raw) if self._subagent_events else None
+        if activity is None:
             return
-        thread_id, kind = raw.get("agentThreadId"), raw.get("kind")
-        if not isinstance(thread_id, str):
-            return
+        thread_id = activity.thread_id
         subagent = self._subagents.get(thread_id)
-        if kind in ("started", "interacted"):
-            # The id is that of the call that spawned or addressed it.
-            key = (None, str(raw.get("id")))
+        if activity.kind in ("started", "interacted"):
+            key = (None, activity.call_id)
             if subagent is None:
-                name = (raw.get("agentPath") or thread_id).rsplit("/", 1)[-1]
-                subagent = self._subagents[thread_id] = _Subagent(name, None)
-            gives_work = kind == "started" or self._call_names.get(key) == "followup_task"
+                subagent = self._subagents[thread_id] = _Subagent(activity.name, None)
+            gives_work = activity.kind == "started" or (
+                self._call_names.get(key) == SUBAGENT_WORK_TOOL
+            )
             if gives_work and not subagent.running:
                 subagent.parent_call_id = self._calls.get(key)
                 self._begin_subagent(thread_id, subagent)
-        elif kind == "completed":
+        elif activity.kind == "completed":
             if subagent is not None and subagent.running:
                 subagent.running = False
                 self._emit(
@@ -644,9 +658,7 @@ class CodexEventTranslator:
         self._out += self._transcript.snapshot()
         # additional_details can name the provider's endpoint, so it stays out.
         self._emit(
-            CustomEvent(
-                name="codex.retrying", value={"message": event.message, "code": event.code}
-            )
+            CustomEvent(name="codex.retrying", value={"message": event.message, "code": event.code})
         )
 
     def _guardian(self, event: GuardianAssessment) -> None:
@@ -723,8 +735,10 @@ def arguments_json(arguments: Any) -> str:
 
 def output_text(output: Any) -> str:
     """A tool output as text: the text of its parts, or JSON if it has others."""
-    if isinstance(output, list) and output and all(
-        isinstance(part, dict) and isinstance(part.get("text"), str) for part in output
+    if (
+        isinstance(output, list)
+        and output
+        and all(isinstance(part, dict) and isinstance(part.get("text"), str) for part in output)
     ):
         return "\n".join(part["text"] for part in output)
     return to_string(output)
