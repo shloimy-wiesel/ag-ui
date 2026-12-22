@@ -31,13 +31,27 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ag_ui.core import ToolCall
 
 logger = logging.getLogger(__name__)
+
+APPROVAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"approved": {"type": "boolean"}},
+    "required": ["approved"],
+}
+"""The answer an approval interrupt expects: ``{"approved": true | false}``."""
+
+
+def is_approved(payload: Any) -> bool:
+    """Whether a resume entry's payload approves the call."""
+    # A real boolean only: truthiness would read the string "false" as approval.
+    return isinstance(payload, Mapping) and payload.get("approved") is True
+
 
 AGUI_METADATA_KEY = "ag-ui"
 """The metadata key AG-UI reserves for its own use."""

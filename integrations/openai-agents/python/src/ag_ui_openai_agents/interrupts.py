@@ -51,19 +51,18 @@ from ag_ui.core import (
     ToolCallResultEvent,
     ToolMessage,
 )
-from .approvals import ApprovalSigner, canonical_arguments, default_approval_signer
+from .approvals import (
+    APPROVAL_SCHEMA,
+    ApprovalSigner,
+    canonical_arguments,
+    default_approval_signer,
+    is_approved,
+)
 from .engine.agui_to_openai import AGUIToOpenAITranslator
 from .engine.helpers import new_tool_result_id, read_attr, to_string
 from .engine.types import HOSTED_TOOL_CALL_TYPES
 
 logger = logging.getLogger(__name__)
-
-APPROVAL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {"approved": {"type": "boolean"}},
-    "required": ["approved"],
-}
-"""The answer an approval interrupt expects: ``{"approved": true | false}``."""
 
 REJECTED = "Tool execution was not approved."
 """Result of a rejected call; the SDK's own default rejection text."""
@@ -454,7 +453,7 @@ async def _answer(
         return ABANDONED
     if entry.status != "resolved":
         return CANCELLED
-    if not _approved(entry.payload):
+    if not is_approved(entry.payload):
         return REJECTED
     if ambiguous:
         return AMBIGUOUS
@@ -481,11 +480,6 @@ async def _enabled(tool: FunctionTool, tool_context: ToolContext[Any], owner: Ag
     if inspect.isawaitable(result):
         result = await result
     return bool(result)
-
-
-def _approved(payload: Any) -> bool:
-    # A real boolean only: truthiness would read the string "false" as approval.
-    return isinstance(payload, Mapping) and payload.get("approved") is True
 
 
 async def _function_tools(

@@ -935,6 +935,137 @@ This package translates the protocol. Your application still owns:
 - model choice, guardrails, tools, handoffs, and OpenAI Agents SDK `RunConfig`;
 - HTTP/WebSocket deployment and scaling.
 
+## Experimental: SDK v1 alpha (Codex runtime)
+
+`ag_ui_openai_agents.codex` serves agents built with the
+[OpenAI Agents SDK v1 alpha](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.7),
+which runs on an embedded Codex runtime. It is opt-in, tested with
+`openai-agents` 1.0.0a7, and will change with the SDK. Everything above this
+section is about the classic SDK and is unaffected.
+
+### Install
+
+Both SDK versions install as `openai-agents`, so use a separate virtual
+environment. The alpha is not on PyPI: install this package, then the wheel for
+your platform from the
+[release notes](https://github.com/openai/openai-agents-python/releases/tag/v1.0.0-alpha.7).
+For Linux x86-64:
+
+```bash
+pip install ag-ui-openai-agents
+pip install "openai-agents @ https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.7/openai_agents-1.0.0a7-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=f9b514fbe191ba4a78644355840774498855087b9b24717f6989fa5e106abffb"
+```
+
+In that environment, the classic names (`OpenAIAgentsAgent`, `AGUITranslator`)
+raise an `ImportError` that says which SDK they need.
+
+### Serve an agent
+
+```python
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from openai_agents.codex import Agent, function_tool
+
+from ag_ui_openai_agents.codex import CodexAgent, CodexStore, add_codex_fastapi_endpoint
+
+
+@function_tool(needs_approval=True, approval_revision="1")
+def refund(order_id: str) -> str:
+    """Refund an order."""
+    return f"Refunded {order_id}"
+
+
+agent = CodexAgent(
+    Agent(
+        model=os.environ["OPENAI_MODEL"],
+        tools=[refund],
+        tool_mode="direct",
+        subagents=False,
+    ),
+    store=CodexStore.sqlite("agent.db", checkpoint_during_turn=True),
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await agent.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+add_codex_fastapi_endpoint(app, agent, "/agent")
+```
+
+A runnable version is in [`examples/codex`](examples/codex/README.md).
+
+### How it maps
+
+| Codex runtime | AG-UI |
+| --- | --- |
+| Assistant text | `TEXT_MESSAGE_*` |
+| Reasoning summaries | `REASONING_*`, one message per summary part |
+| Function, MCP, Code Mode and built-in tool calls | `TOOL_CALL_*`. Set `stream_tool_arguments=True` to stream function arguments as the model writes them |
+| Commands, file changes, web searches, compaction | Activity messages `codex.command`, `codex.file_change`, `codex.web_search`, `codex.compaction` |
+| Native subagents | With `subagent_events=True`: `SUBAGENT_*`, and their function calls tagged with `subagentRunId` |
+| Approvals of functions, commands and patches | `RUN_FINISHED` with an interrupt. Resume with `{"approved": true}` |
+| Client tools (`RunAgentInput.tools`) | `RUN_FINISHED` with `pendingToolCallIds`; the next request brings the results |
+| `shared_state()` in Python tools | `STATE_SNAPSHOT` |
+| Lost model connection | `MESSAGES_SNAPSHOT` without the partial answer, then `CUSTOM` `codex.retrying` |
+| `await agent.cancel(thread_id)` | `RUN_FINISHED` with the `cancelled` outcome |
+
+### Conversations and pauses
+
+The runtime owns the history. Each AG-UI thread is one stored SDK session, and
+a request adds only its new user messages, so edits a client makes to earlier
+messages have no effect. A thread this server does not know starts with the
+client's history as text.
+
+| Store | Conversations | A call waiting for the user |
+| --- | --- | --- |
+| `CodexStore.memory()` (default) | Lost on restart, never evicted | In this process, for `pending_timeout` seconds |
+| `CodexStore.sqlite(path)` | Kept | In this process, for `pending_timeout` seconds |
+| `CodexStore.sqlite(path, checkpoint_during_turn=True)` | Kept | On disk. Survives a restart; any worker on the machine can resume it |
+
+The SDK allows checkpoints only for agents with `tool_mode="direct"`,
+`subagents=False` and function tools, without an environment, handoffs or
+Guardian. Tools with `needs_approval=True` also need an `approval_revision`.
+For other agents, route a thread's requests to the same process.
+
+With checkpoints, a tool that raises gets a generic error as its result, and the
+exception is only logged. A server tool that is cut off (a crash, a disconnect or
+`cancel`) may or may not have taken effect. The thread then answers with the
+error code `tool_outcome_unknown` until the application records the outcome
+with the SDK's `SQLiteSessionStorage.resolve_tool()`.
+
+Without checkpoints, the SDK drops a turn that fails. The next request sends
+its messages again, with a note of the tool calls the failed turn had made.
+
+### Before you deploy
+
+- **Check who owns a thread.** The client chooses `threadId`, and it alone
+  selects the stored conversation and its pending approvals.
+- **Activities show internals:** command output, diffs and absolute paths. Turn
+  them off with `activities=False`.
+- **Tools run concurrently.** The SDK runs function calls one at a time by
+  default; this adapter lifts that, so that all calls waiting for the user are
+  asked together. In memory you can set `max_function_tool_concurrency` yourself.
+- **Set `max_turns`.** The SDK has no default limit on model calls.
+- **Tool policies limit approvals.** The SDK gives a tool with a guardrail,
+  transform or `policy_timeout` 30 seconds by default, including the wait for
+  approval, unless the approval is checkpointed.
+
+### Not supported
+
+- Image, audio and file input. The request fails with `unsupported_input`;
+  later text messages on the thread still work.
+- System and developer messages from the client. They are ignored; use the
+  agent's `instructions` or AG-UI context.
+- Text and reasoning of subagents. The SDK does not expose them.
+- Resuming subagents, Code Mode or commands after a restart. The SDK cannot
+  checkpoint them.
+
 ## Testing and local development
 
 Clone the AG-UI repository, then work from

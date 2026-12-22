@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Experimental: `ag_ui_openai_agents.codex` serves agents of the OpenAI Agents
+  SDK v1 alpha (Codex runtime, tested with 1.0.0a7) over AG-UI. `CodexAgent`
+  and `add_codex_fastapi_endpoint` cover streamed text, reasoning summaries,
+  tool calls, commands, file changes, native subagents, approvals, client
+  tools, stored sessions and cancellation. See "Experimental: SDK v1 alpha" in
+  the README.
+
+### Changed
+
+- The package loads its modules on first use, so it can be imported with the
+  v1 alpha SDK, which has no `agents` module. Public names are unchanged.
+
 ### Security
 
 - Resuming a tool approval now runs only a tool call that this server paused.

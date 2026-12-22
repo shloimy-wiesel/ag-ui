@@ -1,8 +1,10 @@
 """FastAPI endpoint helper for serving an OpenAI Agents SDK agent over AG-UI."""
 
+from __future__ import annotations
+
 import logging
 import re
-from typing import AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Protocol
 
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
@@ -15,8 +17,10 @@ from ag_ui.core import (
     RunStartedEvent,
 )
 from ag_ui.encoder import EventEncoder
-from .agent import OpenAIAgentsAgent
 from .approvals import ConsumedTokens
+
+if TYPE_CHECKING:
+    from .agent import OpenAIAgentsAgent
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,19 @@ def add_openai_agents_fastapi_endpoint(
     # Resolve the signer now, so a per-process approval store is reported at
     # startup rather than on the first request.
     agent.approvals
+    mount_agent(app, agent, path, include_health=include_health)
+
+
+class _StreamingAgent(Protocol):
+    name: str
+
+    def run_streamed(self, input: RunAgentInput) -> Any: ...
+
+
+def mount_agent(
+    app: FastAPI, agent: _StreamingAgent, path: str, *, include_health: bool
+) -> None:
+    """Register the POST route that streams ``agent.run_streamed`` and its health check."""
     # Unique per-route names/operation_ids so mounting several agents on one app
     # does not collide (FastAPI derives both from the handler __name__ otherwise,
     # producing duplicate operation ids and an ambiguous OpenAPI schema).

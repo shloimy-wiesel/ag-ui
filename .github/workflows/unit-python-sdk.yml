@@ -1206,6 +1206,52 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: ./.github/actions/assert-lockfiles-unchanged
 
+  openai-agents-python-codex:
+    name: openai-agents-python-codex
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        # id so the lockfile assertion below can gate on this step's outcome. See
+        # the locked lane for why !cancelled() alone is not enough.
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        working-directory: integrations/openai-agents/python
+        run: uv sync --locked
+
+      - name: Install the OpenAI Agents SDK v1 alpha
+        working-directory: integrations/openai-agents/python
+        # Installed over the locked environment rather than declared in
+        # pyproject.toml. The alpha replaces the classic SDK (both are named
+        # openai-agents), and it ships only as GitHub release wheels, which a
+        # package on PyPI cannot depend on. Pinned by hash, so this lane
+        # changes when someone changes it.
+        run: |
+          set -euo pipefail
+          uv pip install 'openai-agents @ https://github.com/openai/openai-agents-python/releases/download/v1.0.0-alpha.7/openai_agents-1.0.0a7-cp310-abi3-manylinux_2_28_x86_64.whl#sha256=f9b514fbe191ba4a78644355840774498855087b9b24717f6989fa5e106abffb'
+          uv run --no-sync python -c \
+            "import importlib.metadata as m; print('openai-agents', m.version('openai-agents'))"
+
+      - name: Run the Codex adapter tests
+        working-directory: integrations/openai-agents/python
+        # These skip in the locked lane, so this is the only place they run.
+        # The runtime is real; only the model is scripted. -rs prints skips.
+        run: uv run --no-sync python -m pytest -v -rs tests/codex tests/test_lazy_exports.py
+
+      - name: Assert no lockfile was rewritten
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: ./.github/actions/assert-lockfiles-unchanged
+
   # The pinned leg gates merges. The range leg resolves the newest CrewAI 1.x at
   # install time, so it is INFORMATIONAL: job-level continue-on-error shows its
   # result without failing this workflow, and so required-checks.
